@@ -1,11 +1,12 @@
-# 哔哩哔哩 阻止侵入式的登录提示
-此脚本只做两件事:  
-+ 阻止非用户触发的登录框弹出  
-+ 阻止非用户触发的视频暂停  
+# 哔哩哔哩 未登录状态用户体验优化
+此脚本的功能:  
+- 阻止非用户触发的登录框弹出
+- 阻止非用户触发的视频暂停
+- 阻止未登录时评论区截断
 
-[查看脚本](https://github.com/mayushans/bilibili-block-login-prompt/blob/main/user.js)
+[查看脚本](https://github.com/mayushans/bilibili-nologin/blob/main/user.js)  
 
-[哔哩哔哩 阻止侵入式的登录提示 - Greasy Fork](https://greasyfork.org/zh-CN/scripts/482855)
+[哔哩哔哩 未登录状态用户体验优化 - Greasy Fork](https://greasyfork.org/zh-CN/scripts/608105)  
 
-使用浏览器插件 GreasyMonkey、Violentmonkey、TamperMonkey 导入脚本即可使用本脚本。
+使用浏览器插件 GreasyMonkey、Violentmonkey 导入脚本即可使用本脚本。
 
