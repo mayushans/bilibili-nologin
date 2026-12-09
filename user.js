@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         哔哩哔哩 未登录状态用户体验优化
 // @namespace    https://github.com/mayushans/bilibili-nologin
-// @version      0.2.5
+// @version      0.2.8
 // @description  优化哔哩哔哩未登录状态下的用户体验
 // @author       MaYushan
 // @match        https://www.bilibili.com/*
+// @match        https://search.bilibili.com/*
+// @match        https://space.bilibili.com/*
 // @icon         https://www.bilibili.com/favicon.ico?v=1
 // @license      MIT
 // @run-at       document-start
@@ -172,6 +174,77 @@
 
   refreshLoginState();
   window.addEventListener("focus", refreshLoginState);
+
+  // ---- 搜索页 / 个人主页的登录引导 ----
+  // 这两处不经过 MiniLogin 构造，而是直接调用页面已有 Vue 实例的 showFn，
+  // 绕过构造拦截，所以这里补两层：拦截个人主页视频卡片的点击劫持 + 清理登录遮罩。
+  var SPACE_VIDEO_SELECTOR = [
+    ".bili-video-card a[href]",
+    ".upload-video-card a.title[href]",
+    "a.top-video__title[href]",
+    "a.bili-dyn-card-video[href]",
+    ".bili-dyn-card-ugc__wrap",
+  ].join(",");
+
+  document.addEventListener(
+    "click",
+    function (event) {
+      if (!event.isTrusted || event.button > 1) return;
+      if (location.hostname !== "space.bilibili.com") return;
+      var target = event.target;
+      if (!target || typeof target.closest !== "function") return;
+      if (target.closest(".bili-dyn-card-video__mark")) return;
+      var card = target.closest(SPACE_VIDEO_SELECTOR);
+      if (!card) return;
+      var anchor = card.tagName === "A" ? card : card.querySelector("a[href]");
+      if (!anchor) return;
+      // 站点在捕获阶段 preventDefault 后弹登录；这里更早截住，让浏览器按默认行为跳转
+      event.stopImmediatePropagation();
+      if (!target.closest("a[href]")) window.location.assign(anchor.href);
+    },
+    true
+  );
+
+  var LOGIN_MASK_SELECTOR = ".bili-mini-mask,.bili-mini-login,.bili-mini-login-v2";
+
+  function cleanupLoginMasks() {
+    if (!document.body) return;
+    if (isUserTriggered() || hasLoginIntent()) return;
+    var masks = document.querySelectorAll(LOGIN_MASK_SELECTOR);
+    for (var i = 0; i < masks.length; i++) {
+      try {
+        masks[i].remove();
+      } catch (e) {}
+    }
+    document.body.classList.remove("search-login-guide");
+    document.body.classList.remove("space-home-login-guide");
+  }
+
+  var loginMaskTimer = null;
+  function scheduleLoginMaskCleanup() {
+    if (loginMaskTimer) return;
+    loginMaskTimer = setTimeout(function () {
+      loginMaskTimer = null;
+      cleanupLoginMasks();
+    }, 120);
+  }
+
+  function watchLoginMasks() {
+    if (typeof MutationObserver !== "function" || !document.documentElement) return;
+    try {
+      var observer = new MutationObserver(scheduleLoginMaskCleanup);
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+    } catch (e) {}
+    scheduleLoginMaskCleanup();
+  }
+
+  watchLoginMasks();
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", watchLoginMasks);
+  }
+  setTimeout(scheduleLoginMaskCleanup, 1500);
+  setTimeout(scheduleLoginMaskCleanup, 4000);
+
 
   // 登录引导会先 player.pause()，弹窗被拦后画面会一直停住，这里补一次播放
   function resumePlayer(player) {
