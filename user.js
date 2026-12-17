@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         哔哩哔哩 未登录状态用户体验优化
 // @namespace    https://github.com/mayushans/bilibili-nologin
-// @version      0.2.8
+// @version      0.3.0
 // @description  优化哔哩哔哩未登录状态下的用户体验
 // @author       MaYushan
 // @match        https://www.bilibili.com/*
@@ -33,27 +33,57 @@
   // 播放器里自动登录引导的 origin
   var AUTO_ORIGIN = /^(auto_entry|wechat_play|auto_)/;
 
+  // 播放器区域：点击这里属于“点播放/点画面”，不代表登录意图
+  var PLAYER_AREA = [
+    "#bilibili-player",
+    "#playerWrap",
+    ".bpx-player-container",
+    ".bpx-player-video-area",
+    ".bilibili-player",
+  ].join(",");
+  // 但全屏里的弹幕输入等交互仍属于“用户想登录”，不算播放器点击
+  var PLAYER_LOGIN_AREA = [
+    ".bpx-player-dm-input",
+    ".bpx-player-sending-area",
+    ".bpx-player-sending-bar",
+    ".bilibili-player-video-danmaku-input",
+    ".bilibili-player-video-sendbar",
+    "[class*='danmaku-input']",
+  ].join(",");
+
   var lastGesture = 0;
   var lastIntent = 0;
+  var lastGestureInPlayer = false;
   // 用户主动发起的登录流程（如点弹幕框）放行一段时间，覆盖 SDK 下载耗时
   var popupAllowedUntil = 0;
 
-  function markGesture() {
+  function markGesture(e) {
     lastGesture = Date.now();
+    var target = e && e.target;
+    if (target && typeof target.closest === "function") {
+      try {
+        var inLoginArea = !!target.closest(PLAYER_LOGIN_AREA);
+        lastGestureInPlayer = !inLoginArea && !!target.closest(PLAYER_AREA);
+      } catch (err) {
+        lastGestureInPlayer = false;
+      }
+    } else {
+      lastGestureInPlayer = false;
+    }
   }
 
   window.addEventListener("pointerdown", function (e) {
-    if (e.isTrusted) markGesture();
+    if (e.isTrusted) markGesture(e);
   }, true);
   window.addEventListener("touchstart", function (e) {
-    if (e.isTrusted) markGesture();
+    if (e.isTrusted) markGesture(e);
   }, true);
   window.addEventListener("keydown", function (e) {
-    if (e.isTrusted) markGesture();
+    if (e.isTrusted) markGesture(e);
   }, true);
   window.addEventListener("click", function (e) {
     if (!e.isTrusted) return;
-    markGesture();
+    markGesture(e);
     var target = e.target;
     if (target instanceof Element && target.closest(LOGIN_ENTRY)) {
       lastIntent = Date.now();
@@ -66,6 +96,16 @@
 
   function hasLoginIntent() {
     return Date.now() - lastIntent < INTENT_WINDOW;
+  }
+
+  // 是否允许弹出登录框：
+  //   1) 明确点了登录入口（用户真的想登录）
+  //   2) 或者在播放器以外的地方有真实点击（弹幕框、收藏等）
+  // 点播放器画面/播放按钮不算登录意图，避免“点播放就弹登录框”。
+  function loginAllowed() {
+    if (Date.now() < popupAllowedUntil) return true;
+    if (hasLoginIntent()) return true;
+    return isUserTriggered() && !lastGestureInPlayer;
   }
 
   // 未登录访客会被服务端按 buvid3 识别，评论列表只下发 3~4 条并且直接 is_end=true，
@@ -209,7 +249,7 @@
 
   function cleanupLoginMasks() {
     if (!document.body) return;
-    if (isUserTriggered() || hasLoginIntent()) return;
+    if (loginAllowed()) return;
     var masks = document.querySelectorAll(LOGIN_MASK_SELECTOR);
     for (var i = 0; i < masks.length; i++) {
       try {
@@ -247,12 +287,15 @@
 
 
   // 登录引导会先 player.pause()，弹窗被拦后画面会一直停住，这里补一次播放
+  // 后台标签页也要恢复，否则会出现“切后台 1 分钟就被暂停”的观感
   function resumePlayer(player) {
     var p = player || window.player;
     try {
       if (!p || typeof p.play !== "function") return;
-      if (document.hidden) return;
       if (typeof p.isPaused === "function" && !p.isPaused()) return;
+      // 还没真正开始播放（进度为 0）时不主动起播，避免打开页面就自动播
+      var time = typeof p.getCurrentTime === "function" ? p.getCurrentTime() : 0;
+      if (!(time > 0)) return;
       var ret = p.play();
       if (ret && typeof ret.catch === "function") ret.catch(function () {});
     } catch (e) {}
@@ -264,7 +307,7 @@
     if (!instance || typeof instance.showComponent !== "function") return instance;
     var rawShow = instance.showComponent;
     instance.showComponent = function () {
-      if (!isUserTriggered() && Date.now() >= popupAllowedUntil) {
+      if (!loginAllowed()) {
         console.log(TAG, "已拦截一次非用户触发的登录弹窗");
         resumePlayer();
         return;
@@ -303,8 +346,21 @@
     },
   });
 
+  // 登录引导的调用栈特征（新版策略名 + 弹窗入口）
+  // 注意：函数名不要包含 loginGuide，否则会匹配到自己这一帧
+  var LOGIN_GUIDE_STACK = /loginVersion|openQuickLogin|prepareLoginGuide/i;
+
+  function fromLoginStrategy() {
+    try {
+      return LOGIN_GUIDE_STACK.test(new Error().stack || "");
+    } catch (e) {
+      return false;
+    }
+  }
+
   // 兜底：openQuickLogin 打开登录引导前会 requestStatue(Normal) 退出全屏，
-  // 调用栈里能直接看到 openQuickLogin。
+  // 登录策略则会先 pause() 再弹窗。这两个动作都在弹窗前发生，
+  // 所以即使策略已经被注册，也要在这里拦下来。
   function patchPlayer(player) {
     if (!player || player.__biliLoginPatched) return player;
     try {
@@ -312,12 +368,22 @@
       var rawRequestStatue = player.requestStatue;
       if (typeof rawRequestStatue === "function") {
         player.requestStatue = function () {
-          var stack = new Error().stack || "";
-          if (stack.indexOf("openQuickLogin") !== -1 && !hasLoginIntent()) {
+          if (fromLoginStrategy() && !hasLoginIntent()) {
             console.log(TAG, "已拦下登录引导的退出全屏");
             return;
           }
           return rawRequestStatue.apply(this, arguments);
+        };
+      }
+      var rawPause = player.pause;
+      if (typeof rawPause === "function") {
+        player.pause = function () {
+          // 用户自己点暂停、或本身就在登录流程里，正常放行
+          if (fromLoginStrategy() && !hasLoginIntent() && !loginAllowed()) {
+            console.log(TAG, "已忽略登录引导的暂停");
+            return;
+          }
+          return rawPause.apply(this, arguments);
         };
       }
     } catch (e) {}
@@ -333,6 +399,7 @@
     },
     set: function (value) {
       playerValue = patchPlayer(value);
+      if (value) scheduleVideoPatch();
     },
   });
 
@@ -359,12 +426,54 @@
       }
     });
 
+    // 新版把注册逻辑收在 initLoginStrategies 里，mounted 时就会执行一次：
+    //   loginVersionGuideOnStart()  -> 监听 Player_Play，点播放即 pause() + openQuickLogin
+    //   loginVersionBackBlock(300)  -> 后台/切换视频时 pause()
+    //   loginVersionEveryPlayInternval(60) -> 播满 60s 就 pause()
+    // 补丁往往晚于 mounted，所以除了把方法置空，还要清掉已经注册的回调。
+    if (typeof component.initLoginStrategies === "function") {
+      component.initLoginStrategies = function () {
+        try {
+          if (this._loginDisposed || !this.player) return;
+          this._loginStrategiesReady = true;
+          if (this._loginStrategyPlayer !== this.player || !this._loginStrategiesStarted) {
+            if (typeof this.clearLoginStrategies === "function") this.clearLoginStrategies();
+          }
+          // 充电专属视频的试看限制保留，其余自动登录策略都不注册
+          var trial = typeof this.getTrialPlayConfig === "function" ? this.getTrialPlayConfig() : null;
+          if (trial && typeof this.loginVersionTrialPlay === "function" && this.player) {
+            this._loginStrategyPlayer = this.player;
+            this._loginStrategiesStarted = true;
+            this.loginVersionTrialPlay(trial);
+          }
+        } catch (e) {}
+      };
+    }
+
+    // 页面挂载时 prepareLoginGuide 会先 pause() 再预加载登录 SDK
+    if (typeof component.prepareLoginGuide === "function") {
+      component.prepareLoginGuide = function () {};
+    }
+
+    // 清空已经注册的监听（补丁晚于 mounted 的情况）
+    try {
+      if (typeof component.clearLoginStrategies === "function") component.clearLoginStrategies();
+    } catch (e) {}
+
+    // mounted 阶段已经被登录引导暂停过的，补丁后恢复播放
+    try {
+      if (window.__loginGuidePausedPlayer && window.__loginGuidePausedPlayer === component.player) {
+        delete window.__loginGuidePausedPlayer;
+        resumePlayer(component.player);
+      }
+    } catch (e) {}
+
     var rawOpen = component.openQuickLogin;
     component.openQuickLogin = function (entry, options) {
       // 试看（充电专属）的登录限制保持原样
       if (options && options.trial) return rawOpen.apply(this, arguments);
       var isAuto = !options || AUTO_ORIGIN.test(String(options.origin || ""));
-      if (!isUserTriggered() || (isAuto && !hasLoginIntent())) {
+      if (!loginAllowed() || (isAuto && !hasLoginIntent())) {
         console.log(TAG, "已拦截视频页自动登录引导");
         resumePlayer(this.player);
         return;
@@ -376,29 +485,48 @@
   }
 
   function patchVideoPage() {
-    var root = document.getElementById("app");
-    var vm = root && root.__vue__;
-    if (!vm) return false;
+    var roots = [
+      document.getElementById("app"),
+      document.getElementById("video-page-app"),
+    ];
     var found = false;
-    (function walk(node) {
-      if (!node || found) return;
-      if (patchVideoComponent(node)) {
-        found = true;
-        return;
-      }
-      var children = node.$children || [];
-      for (var i = 0; i < children.length; i++) walk(children[i]);
-    })(vm);
+    for (var r = 0; r < roots.length && !found; r++) {
+      var vm = roots[r] && roots[r].__vue__;
+      if (!vm) continue;
+      (function walk(node) {
+        if (!node || found) return;
+        if (patchVideoComponent(node)) {
+          found = true;
+          return;
+        }
+        var children = node.$children || [];
+        for (var i = 0; i < children.length; i++) walk(children[i]);
+      })(vm);
+    }
     return found;
   }
 
-  // 视频页是 Vue 2 SSR 挂载到 #app，__vue__ 需要等挂载完成
+  // 视频页是 Vue 2 SSR 挂载到 #app，__vue__ 需要等挂载完成；
+  // 站内切换视频时组件会重建，所以播放器变化后要再补一次。
   var patchTries = 0;
-  (function tryPatch() {
-    if (patchVideoPage()) return;
+  function runVideoPatch() {
+    if (patchVideoPage()) return true;
     patchTries += 1;
-    if (patchTries < 60) setTimeout(tryPatch, 200);
+    return patchTries > 100;
+  }
+
+  // 立即尝试，并在播放器重建后补几次
+  function scheduleVideoPatch() {
+    [0, 100, 300, 700, 1500, 3000].forEach(function (delay) {
+      setTimeout(runVideoPatch, delay);
+    });
+  }
+
+  (function tryPatch() {
+    if (runVideoPatch()) return;
+    setTimeout(tryPatch, 200);
   })();
+  window.addEventListener("popstate", scheduleVideoPatch);
 
   // 新评论区是 <bili-comments> 自定义元素，未登录时：
   //   limitMaskState = xS({user, count})
